@@ -37,6 +37,8 @@ public final class GboardDynamicLmReader {
     private static final int MAX_ITERATIONS = 50_000;
     private static final int MAX_ENTRIES = 25_000;
     private static final int MAX_WORD_LEN = 48;
+    private static final int[] CANDIDATE_TOKEN_FIELDS = new int[] { 2, 3, 4, 5 };
+    private static volatile int discoveredTokenField = -1;
 
     private static final Object REFLECTION_LOCK = new Object();
     private static volatile boolean reflectionProbed = false;
@@ -130,35 +132,92 @@ public final class GboardDynamicLmReader {
         List<NgramEntry> entries = new ArrayList<>();
         byte[] descriptorBytes = encodeLanguageModelDescriptor(lmType, filePath, language, country);
         boolean opened = false;
+        int iters = 0;
+        String firstRespSummary = "";
+        int usedTokenField = discoveredTokenField;
         try {
             opened = bridge.open(descriptorBytes);
             if (!opened) {
+                if (isDebugLoggable()) {
+                    safeLogDebug("DynamicLm open returned false (type=" + lmType + ", file=" + filePath + ")");
+                }
                 return new DynamicLmEntries(entries);
             }
-            byte[] token = null;
-            for (int iter = 0; iter < MAX_ITERATIONS && entries.size() < MAX_ENTRIES; iter++) {
-                byte[] requestBytes = encodeIterateRequest(descriptorBytes, token);
-                byte[] responseBytes = bridge.iterate(requestBytes);
-                if (responseBytes == null || responseBytes.length == 0) {
-                    break;
-                }
-                ParsedIterateResponse parsed = parseIterateResponse(responseBytes);
-                for (int i = 0; i < parsed.entries.size() && entries.size() < MAX_ENTRIES; i++) {
-                    NgramEntry entry = parsed.entries.get(i);
-                    if (isValidLearnedWord(entry.word)) {
-                        entries.add(entry);
+
+            // First iteration (no token).
+            byte[] firstReq = encodeIterateRequest(descriptorBytes, null, 2);
+            byte[] firstResp = bridge.iterate(firstReq);
+            if (firstResp == null || firstResp.length == 0) {
+                return new DynamicLmEntries(entries);
+            }
+            iters = 1;
+            if (isDebugLoggable()) {
+                firstRespSummary = summarizeWireFields(firstResp);
+            }
+            ParsedIterateResponse parsed = parseIterateResponse(firstResp);
+            collectValidEntries(parsed.entries, entries);
+            byte[] token = parsed.nextToken;
+
+            while (token != null && token.length > 0
+                    && iters < MAX_ITERATIONS && entries.size() < MAX_ENTRIES) {
+                if (usedTokenField > 0) {
+                    byte[] nextResp = bridge.iterate(
+                            encodeIterateRequest(descriptorBytes, token, usedTokenField));
+                    iters++;
+                    if (nextResp == null || nextResp.length == 0) {
+                        break;
                     }
+                    ParsedIterateResponse nextParsed = parseIterateResponse(nextResp);
+                    if (Arrays.equals(token, nextParsed.nextToken)) {
+                        break;
+                    }
+                    collectValidEntries(nextParsed.entries, entries);
+                    token = nextParsed.nextToken;
+                } else {
+                    // Auto-discover the protobuf field number of `token` in IterateOverDynamicLmRequest.
+                    ParsedIterateResponse advanced = null;
+                    for (int candidateField : CANDIDATE_TOKEN_FIELDS) {
+                        byte[] probeResp = bridge.iterate(
+                                encodeIterateRequest(descriptorBytes, token, candidateField));
+                        iters++;
+                        if (probeResp == null || probeResp.length == 0) {
+                            usedTokenField = candidateField;
+                            discoveredTokenField = candidateField;
+                            advanced = new ParsedIterateResponse(
+                                    java.util.Collections.emptyList(), null);
+                            break;
+                        }
+                        ParsedIterateResponse probeParsed = parseIterateResponse(probeResp);
+                        if (!Arrays.equals(token, probeParsed.nextToken)) {
+                            usedTokenField = candidateField;
+                            discoveredTokenField = candidateField;
+                            advanced = probeParsed;
+                            break;
+                        }
+                    }
+                    if (advanced == null) {
+                        break;
+                    }
+                    collectValidEntries(advanced.entries, entries);
+                    token = advanced.nextToken;
                 }
-                if (parsed.nextToken == null || parsed.nextToken.length == 0) {
-                    break;
+            }
+            if (isDebugLoggable()) {
+                StringBuilder sample = new StringBuilder();
+                int limit = Math.min(8, entries.size());
+                for (int i = 0; i < limit; i++) {
+                    if (i > 0) sample.append(',');
+                    NgramEntry e = entries.get(i);
+                    sample.append(e.word).append(':').append(e.count);
                 }
-                if (token != null && Arrays.equals(token, parsed.nextToken)) {
-                    break;
-                }
-                token = parsed.nextToken;
+                safeLogDebug("DynamicLm read (type=" + lmType + ", tokenField=" + usedTokenField
+                        + ", iters=" + iters
+                        + ", validEntries=" + entries.size()
+                        + ", firstResp=" + firstRespSummary
+                        + ", sample=[" + sample + "])");
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Dynamic LM iteration error (type=" + lmType + "): " + t.getMessage());
+            safeLogWarn("Dynamic LM iteration error (type=" + lmType + "): " + t.getMessage());
         } finally {
             if (opened) {
                 try {
@@ -263,7 +322,25 @@ public final class GboardDynamicLmReader {
         return out.toByteArray();
     }
 
+    private static void collectValidEntries(List<NgramEntry> src, List<NgramEntry> dst) {
+        if (src == null) return;
+        for (int i = 0; i < src.size() && dst.size() < MAX_ENTRIES; i++) {
+            NgramEntry entry = src.get(i);
+            if (isValidLearnedWord(entry.word)) {
+                dst.add(entry);
+            }
+        }
+    }
+
+    static void resetDiscoveredTokenFieldForTests() {
+        discoveredTokenField = -1;
+    }
+
     static byte[] encodeIterateRequest(byte[] descriptorBytes, byte[] token) {
+        return encodeIterateRequest(descriptorBytes, token, 2);
+    }
+
+    static byte[] encodeIterateRequest(byte[] descriptorBytes, byte[] token, int tokenFieldNumber) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(
                 (descriptorBytes != null ? descriptorBytes.length : 0)
                         + (token != null ? token.length : 0) + 16);
@@ -271,7 +348,7 @@ public final class GboardDynamicLmReader {
             writeBytesField(out, 1, descriptorBytes);
         }
         if (token != null && token.length > 0) {
-            writeBytesField(out, 2, token);
+            writeBytesField(out, tokenFieldNumber, token);
         }
         return out.toByteArray();
     }
@@ -486,6 +563,59 @@ public final class GboardDynamicLmReader {
             default:
                 return -1;
         }
+    }
+
+    private static boolean isDebugLoggable() {
+        try {
+            return Log.isLoggable(TAG, Log.DEBUG);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void safeLogDebug(String msg) {
+        try {
+            Log.d(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void safeLogWarn(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String summarizeWireFields(byte[] data) {
+        if (data == null || data.length == 0) return "empty";
+        StringBuilder sb = new StringBuilder();
+        sb.append("len=").append(data.length).append('[');
+        int pos = 0;
+        int fields = 0;
+        while (pos < data.length && fields < 12) {
+            long tag = readVarint(data, pos);
+            if (tag <= 0) break;
+            pos = skipVarint(data, pos);
+            int fn = (int) (tag >>> 3);
+            int wt = (int) (tag & 0x7);
+            if (fields > 0) sb.append(',');
+            sb.append('f').append(fn).append(':').append(wt);
+            if (wt == 2) {
+                long sl = readVarint(data, pos);
+                if (sl < 0) break;
+                pos = skipVarint(data, pos);
+                sb.append('(').append(sl).append(')');
+                pos += (int) sl;
+            } else {
+                int np = skipField(data, pos, wt);
+                if (np < 0) break;
+                pos = np;
+            }
+            fields++;
+        }
+        sb.append(']');
+        return sb.toString();
     }
 
     private static void copyFile(File src, File dst) throws IOException {

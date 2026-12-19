@@ -924,8 +924,14 @@ public final class GboardMultiGlideDictionaryManager {
             DynamicLmSource src = sources.get(i);
             GboardDynamicLmReader.DynamicLmEntries entries = GboardDynamicLmReader.read(
                     context, src.file, src.type, src.language, src.country);
-            totalMerged += GboardDynamicLmReader.mergeIntoPack(
+            int merged = GboardDynamicLmReader.mergeIntoPack(
                     entries, trie, bigrams, lang, hasDedicatedUmlauts);
+            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                Log.d(TAG, "DynamicLm source for '" + lang + "': type=" + src.type
+                        + " file=" + src.file.getName() + " size=" + src.file.length()
+                        + " merged=" + merged);
+            }
+            totalMerged += merged;
         }
         return totalMerged;
     }

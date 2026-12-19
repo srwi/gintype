@@ -16,6 +16,7 @@ public class GboardDynamicLmAndLearningTest {
 
     @Test
     public void dynamicLmIterationParsesPaginatedNgramsAndMergesIntoCompactedTrie() {
+        GboardDynamicLmReader.resetDiscoveredTokenFieldForTests();
         byte[] ngram1 = GboardDynamicLmReader.encodeNgramForTest("Turjo", "", 5, 1700000000L);
         byte[] ngram2 = GboardDynamicLmReader.encodeNgramForTest("Turjo", "hey there", 3, 1700000001L);
         byte[] invalidToken = GboardDynamicLmReader.encodeNgramForTest("<UNK>", "", 10, 1700000002L);
@@ -81,6 +82,7 @@ public class GboardDynamicLmAndLearningTest {
 
     @Test
     public void dynamicLmIterationStopsOnRepeatedToken() {
+        GboardDynamicLmReader.resetDiscoveredTokenFieldForTests();
         byte[] ngram = GboardDynamicLmReader.encodeNgramForTest("GinType", "", 2, 1L);
         byte[] stuckToken = new byte[] { 0x7F, 0x00, 0x11 };
         byte[] stuckPage = buildResponse(stuckToken, ngram);
@@ -105,8 +107,46 @@ public class GboardDynamicLmAndLearningTest {
 
         GboardDynamicLmReader.DynamicLmEntries result = GboardDynamicLmReader.readWithBridge(
                 stuckBridge, "/tmp/userhistory.lm", GboardDynamicLmReader.LM_TYPE_USER_HISTORY, "en", "");
-        assertEquals("Should break on repeated token after 2 iterations", 2, calls[0]);
+        assertEquals("Should probe candidate fields and stop without duplicating page 1", 1, result.entries.size());
+        assertTrue(calls[0] >= 2);
+    }
+
+    @Test
+    public void dynamicLmIterationAutoDiscoversTokenFieldNumber() {
+        GboardDynamicLmReader.resetDiscoveredTokenFieldForTests();
+        byte[] ngram1 = GboardDynamicLmReader.encodeNgramForTest("FirstWord", "", 3, 1L);
+        byte[] ngram2 = GboardDynamicLmReader.encodeNgramForTest("Wensol", "", 4, 2L);
+        byte[] token1 = new byte[] { 's', 'e', 'h', 'r' };
+        byte[] page1 = buildResponse(token1, ngram1);
+        byte[] page2 = buildResponse(null, ngram2);
+
+        GboardDynamicLmReader.NativeBridge field3Bridge = new GboardDynamicLmReader.NativeBridge() {
+            @Override
+            public boolean open(byte[] descriptorBytes) {
+                return true;
+            }
+
+            @Override
+            public byte[] iterate(byte[] requestBytes) {
+                // Only advance when token is sent in field 3 (tag = (3<<3)|2 = 0x1A).
+                for (int i = 0; i < requestBytes.length; i++) {
+                    if ((requestBytes[i] & 0xFF) == 0x1A) {
+                        return page2;
+                    }
+                }
+                return page1;
+            }
+
+            @Override
+            public void close(byte[] descriptorBytes) {
+            }
+        };
+
+        GboardDynamicLmReader.DynamicLmEntries result = GboardDynamicLmReader.readWithBridge(
+                field3Bridge, "/tmp/userhistory.lm", GboardDynamicLmReader.LM_TYPE_USER_HISTORY, "de", "");
         assertEquals(2, result.entries.size());
+        assertEquals("FirstWord", result.entries.get(0).word);
+        assertEquals("Wensol", result.entries.get(1).word);
     }
 
     @Test
