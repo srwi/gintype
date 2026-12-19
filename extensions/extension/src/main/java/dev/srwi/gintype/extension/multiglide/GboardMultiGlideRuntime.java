@@ -96,6 +96,7 @@ public final class GboardMultiGlideRuntime {
         Runnable stockSwipeAutospaceRunnable = null;
         Runnable livePreviewSettleRunnable = null;
         boolean lastPressWasBackspace = false;
+        String lastMultiGlideCommittedWord = null;
         final KineticaDtwDecoder livePreviewDecoder = new KineticaDtwDecoder();
         final AtomicBoolean liveDecodeInFlight = new AtomicBoolean(false);
         final AtomicInteger liveDecodeGeneration = new AtomicInteger(0);
@@ -667,19 +668,36 @@ public final class GboardMultiGlideRuntime {
                     }
                     boolean downOnBackspace = session.geometry.isBackspaceKeyAt(x, y);
                     session.lastPressWasBackspace = downOnBackspace;
-                    if (correctionEnabled && !downOnBackspace && !session.geometry.isOnLetterArea(x, y)) {
+                    boolean downOnLetter = session.geometry.isOnLetterArea(x, y);
+                    if (downOnLetter) {
+                        session.lastMultiGlideCommittedWord = null;
+                    }
+                    if (!downOnBackspace && !downOnLetter) {
                         boolean downOnSpace = session.geometry.isSpaceKeyAt(x, y);
                         MultiGlideGeometry.KeySpec hit = session.geometry.findKeyAt(x, y);
                         boolean isModifierOrNav = !downOnSpace && hit == null
                                 && session.geometry.isNonCharControlKeyAt(x, y);
-                        if (downOnSpace || (!isModifierOrNav
-                                && (hit == null || session.geometry.isPunctuationChar(hit.character)))) {
-                            String beforeSnap = readTextBeforeCursorSnapshot(handler, context);
-                            String afterSnap = readTextAfterCursorSnapshot(handler, context);
-                            long nowMs = System.currentTimeMillis();
-                            synchronized (CORRECTION_LOCK) {
-                                CORRECTION_TRACKER.onEditorStateObserved(
-                                        beforeSnap, afterSnap, true, nowMs, correctionListener(context));
+                        boolean isWordBoundaryKey = downOnSpace || (!isModifierOrNav
+                                && (hit == null || session.geometry.isPunctuationChar(hit.character)));
+                        if (isWordBoundaryKey) {
+                            String beforeSnap = null;
+                            if (correctionEnabled) {
+                                beforeSnap = readTextBeforeCursorSnapshot(handler, context);
+                                String afterSnap = readTextAfterCursorSnapshot(handler, context);
+                                long nowMs = System.currentTimeMillis();
+                                synchronized (CORRECTION_LOCK) {
+                                    CORRECTION_TRACKER.onEditorStateObserved(
+                                            beforeSnap, afterSnap, true, nowMs, correctionListener(context));
+                                }
+                            }
+                            if (!session.core.multiGlideTakeoverActive
+                                    && !dev.srwi.gintype.extension.settings.GboardInputTypeGuard
+                                            .isLearningBlockedInput(context)) {
+                                if (beforeSnap == null) {
+                                    beforeSnap = readTextBeforeCursorSnapshot(handler, context);
+                                }
+                                recordNormalTypedWordAtBoundary(
+                                        context, session, activeLangs, activeLang, beforeSnap);
                             }
                         }
                     }
@@ -2183,7 +2201,12 @@ public final class GboardMultiGlideRuntime {
                         langs, session.geometry.hasDedicatedUmlauts());
                 String commitLang = MultiGlideMultilingualDecoder.resolveCommitLanguage(
                         word, prevWord, packs, primaryLang);
-                GboardMultiGlideDictionaryManager.recordCommittedWord(prevWord, word, commitLang);
+                session.lastMultiGlideCommittedWord = word;
+                if (!dev.srwi.gintype.extension.settings.GboardInputTypeGuard
+                        .isLearningBlockedInput(context)) {
+                    GboardMultiGlideDictionaryManager.recordCommittedWord(
+                            context, prevWord, word, commitLang);
+                }
                 GboardMultiGlideTraceLogger.logCommit(context, word, autospaceInserted, prevWord);
                 if (alternatives != null) {
                     GboardThiccTopBarRuntime.recordMultiGlideDecodedWord(word, alternatives);
@@ -2277,6 +2300,83 @@ public final class GboardMultiGlideRuntime {
             Log.w(TAG, "previewWordToInputConnection failed", t);
         }
         return extraChars;
+    }
+
+    private static void recordNormalTypedWordAtBoundary(
+            Context context,
+            HandlerSession session,
+            List<String> activeLangs,
+            String primaryLang,
+            String textBeforeCursor
+    ) {
+        String[] pair = extractTrailingWordPair(textBeforeCursor);
+        if (pair == null) return;
+        String word = pair[0];
+        String prevWord = pair[1];
+        if (word.equalsIgnoreCase(session.lastMultiGlideCommittedWord)) {
+            session.lastMultiGlideCommittedWord = null;
+            return;
+        }
+        List<LanguagePack> packs = GboardMultiGlideDictionaryManager.getLoadedIfReady(
+                activeLangs, session.geometry.hasDedicatedUmlauts());
+        String commitLang = MultiGlideMultilingualDecoder.resolveCommitLanguage(
+                word, prevWord, packs, primaryLang);
+        GboardMultiGlideDictionaryManager.recordCommittedWord(context, prevWord, word, commitLang);
+    }
+
+    /**
+     * Extracts {@code [trailingWord, precedingWordOrNull]} when {@code textBeforeCursor} ends
+     * directly with a valid word (no trailing whitespace), or returns {@code null} otherwise.
+     */
+    static String[] extractTrailingWordPair(String textBeforeCursor) {
+        if (textBeforeCursor == null || textBeforeCursor.isEmpty()) return null;
+        int end = textBeforeCursor.length();
+        char last = textBeforeCursor.charAt(end - 1);
+        if (!Character.isLetter(last)) return null;
+
+        int start = end - 1;
+        while (start > 0) {
+            char c = textBeforeCursor.charAt(start - 1);
+            if (Character.isLetter(c) || c == '\'' || c == '\u2019' || c == '-') {
+                start--;
+            } else {
+                break;
+            }
+        }
+        // Reject words immediately attached to digits/URLs/emails (e.g. "foo@bar", "abc123").
+        if (start > 0) {
+            char before = textBeforeCursor.charAt(start - 1);
+            if (Character.isDigit(before) || before == '@' || before == '/' || before == '_') {
+                return null;
+            }
+        }
+        String word = textBeforeCursor.substring(start, end);
+        if (!GboardDynamicLmReader.isValidLearnedWord(word)) {
+            return null;
+        }
+
+        // Optional preceding word separated by whitespace.
+        String prevWord = null;
+        int pEnd = start;
+        while (pEnd > 0 && Character.isWhitespace(textBeforeCursor.charAt(pEnd - 1))) {
+            pEnd--;
+        }
+        if (pEnd < start && pEnd > 0 && Character.isLetter(textBeforeCursor.charAt(pEnd - 1))) {
+            int pStart = pEnd - 1;
+            while (pStart > 0) {
+                char c = textBeforeCursor.charAt(pStart - 1);
+                if (Character.isLetter(c) || c == '\'' || c == '\u2019' || c == '-') {
+                    pStart--;
+                } else {
+                    break;
+                }
+            }
+            String candidatePrev = textBeforeCursor.substring(pStart, pEnd);
+            if (GboardDynamicLmReader.isValidLearnedWord(candidatePrev)) {
+                prevWord = candidatePrev;
+            }
+        }
+        return new String[] { word, prevWord };
     }
 
     private static String readTextBeforeCursorSnapshot(Object handler, Context context) {
