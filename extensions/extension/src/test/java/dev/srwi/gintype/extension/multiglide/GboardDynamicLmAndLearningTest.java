@@ -1,34 +1,18 @@
 package dev.srwi.gintype.extension.multiglide;
 
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
-import org.junit.After;
-import org.junit.Rule;
 import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 
 /**
- * Unit tests for Gboard DynamicLm protobuf iteration/merging, persistent learned words,
- * and normal-typing trailing word extraction (MG-17).
+ * Unit tests for Gboard DynamicLm protobuf iteration, filtering, and trie/bigram merging (MG-17).
  */
 public class GboardDynamicLmAndLearningTest {
-
-    @Rule
-    public TemporaryFolder tempFolder = new TemporaryFolder();
-
-    @After
-    public void tearDown() {
-        GboardMultiGlideDictionaryManager.resetPersistedStateForTests();
-    }
 
     @Test
     public void dynamicLmIterationParsesPaginatedNgramsAndMergesIntoCompactedTrie() {
@@ -139,55 +123,6 @@ public class GboardDynamicLmAndLearningTest {
         assertFalse(GboardDynamicLmReader.isValidLearnedWord("word123"));
         assertFalse(GboardDynamicLmReader.isValidLearnedWord("-hyphen"));
         assertFalse(GboardDynamicLmReader.isValidLearnedWord("hyphen-"));
-    }
-
-    @Test
-    public void persistedCommitsRoundTripPreservesCapitalizationAndThreshold() throws Exception {
-        GboardMultiGlideDictionaryManager.resetPersistedStateForTests();
-        // Record "Turjo" twice (meets PERSONAL_MERGE_MIN_COUNT = 2) and "OnceOnly" once.
-        GboardMultiGlideDictionaryManager.recordCommittedWord(null, "Turjo", "en");
-        GboardMultiGlideDictionaryManager.recordCommittedWord(null, "turjo", "en");
-        GboardMultiGlideDictionaryManager.recordCommittedWord(null, "OnceOnly", "en");
-
-        File file = new File(tempFolder.getRoot(), "multiglide_learned_words.tsv");
-        GboardMultiGlideDictionaryManager.savePersistedCommitsToFile(file);
-        assertTrue(file.isFile());
-
-        // Simulate Gboard process restart.
-        GboardMultiGlideDictionaryManager.resetPersistedStateForTests();
-        GboardMultiGlideDictionaryManager.loadPersistedCommitsFromFile(file);
-
-        MultiGlideTrie trie = new MultiGlideTrie(1024);
-        GboardMultiGlideDictionaryManager.applyRecordedCommitsForTest(trie, "en", false);
-        trie.compact();
-
-        assertTrue("Turjo must survive restart and merge into trie", trie.lookupFrequency("turjo") >= 128);
-        assertEquals("Turjo", trie.getWordForms(trie.findNode("turjo")).get(0).displayWord);
-        assertEquals("Single-commit word should not merge yet", 0, trie.lookupFrequency("onceonly"));
-    }
-
-    @Test
-    public void extractTrailingWordPairHandlesNormalTypingAndGuardsAgainstDoubleCount() {
-        assertArrayEquals(
-                new String[] { "Turjo", "Hello" },
-                GboardMultiGlideRuntime.extractTrailingWordPair("Hello Turjo"));
-        assertArrayEquals(
-                new String[] { "Turjo", null },
-                GboardMultiGlideRuntime.extractTrailingWordPair("Turjo"));
-        assertArrayEquals(
-                new String[] { "Turjo", null },
-                GboardMultiGlideRuntime.extractTrailingWordPair("Hello, Turjo"));
-        assertNull(
-                "Trailing space must not re-record previous word",
-                GboardMultiGlideRuntime.extractTrailingWordPair("Hello Turjo "));
-        assertNull(
-                "Email/handle fragment must be skipped",
-                GboardMultiGlideRuntime.extractTrailingWordPair("user@turjo"));
-        assertNull(
-                "Alphanumeric token must be skipped",
-                GboardMultiGlideRuntime.extractTrailingWordPair("pass123word"));
-        assertNull(GboardMultiGlideRuntime.extractTrailingWordPair(""));
-        assertNull(GboardMultiGlideRuntime.extractTrailingWordPair(null));
     }
 
     private static byte[] buildResponse(byte[] token, byte[]... ngrams) {

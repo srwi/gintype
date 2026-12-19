@@ -6,18 +6,11 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.UserDictionary;
 import android.util.Log;
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -32,13 +25,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Manages MultiGlide prefix Tries and BigramTables extracted at runtime directly from
  * Gboard's installed/downloaded Delight5 {@code .lm} language models, layered with
  * Gboard's dynamic language models ({@code USER_HISTORY}, {@code PERSONAL_DICTIONARY},
- * {@code CONTACTS}), Android's UserDictionary, and persistent learned commits.
+ * {@code CONTACTS}), Android's UserDictionary, and in-session committed words.
  */
 public final class GboardMultiGlideDictionaryManager {
 
@@ -57,6 +49,7 @@ public final class GboardMultiGlideDictionaryManager {
         public final long sourceLastModified;
         public final long sourceLength;
         public volatile String dynamicLmFingerprint = "";
+        public volatile long dynamicLmTotalBytes = 0L;
         public final java.util.concurrent.locks.ReentrantReadWriteLock rwLock =
                 new java.util.concurrent.locks.ReentrantReadWriteLock();
 
@@ -94,8 +87,6 @@ public final class GboardMultiGlideDictionaryManager {
 
     private static final String DELIGHT5_FACILITATOR_CLASS =
             "com.google.android.apps.inputmethod.libs.delight5.Delight5Facilitator";
-    private static final String PERSISTED_COMMITS_FILENAME = "multiglide_learned_words.tsv";
-    private static final int MAX_PERSISTED_COMMITS = 4096;
 
     static final class DynamicLmSource {
         final File file;
@@ -117,8 +108,6 @@ public final class GboardMultiGlideDictionaryManager {
     private static final Map<String, Long> LAST_REFRESH_PROBE_MS = new ConcurrentHashMap<>();
     private static final Map<String, Integer> COMMIT_COUNTS = new ConcurrentHashMap<>();
     private static final Map<String, String> COMMIT_DISPLAY_FORMS = new ConcurrentHashMap<>();
-    private static final AtomicBoolean PERSISTED_COMMITS_LOADED = new AtomicBoolean(false);
-    private static final AtomicBoolean PERSIST_WRITE_SCHEDULED = new AtomicBoolean(false);
     private static final Object REFLECTION_LOCK = new Object();
     private static final ExecutorService LOADER_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "GboardMultiGlideDictLoader");
@@ -445,8 +434,10 @@ public final class GboardMultiGlideDictionaryManager {
                 if (onlyIfFileChanged && current != null && current.hasDedicatedUmlauts == hasDedicatedUmlauts) {
                     File liveLm = resolveLmFile(appContext, key);
                     if (liveLm == null || current.matches(liveLm, hasDedicatedUmlauts)) {
-                        refreshDynamicSourcesIfChanged(appContext, current, key);
-                        return current;
+                        boolean needsFullRebuild = refreshDynamicSourcesIfChanged(appContext, current, key);
+                        if (!needsFullRebuild) {
+                            return current;
+                        }
                     }
                 } else if (!onlyIfFileChanged && current != null && current.hasDedicatedUmlauts == hasDedicatedUmlauts) {
                     return current;
@@ -484,7 +475,6 @@ public final class GboardMultiGlideDictionaryManager {
             String key,
             boolean hasDedicatedUmlauts
     ) throws IOException {
-        ensurePersistedCommitsLoaded(context);
         File lmFile = resolveLmFile(context, key);
         if (lmFile == null) {
             return null;
@@ -514,6 +504,7 @@ public final class GboardMultiGlideDictionaryManager {
                 lmFile.lastModified(),
                 lmFile.length());
         pack.dynamicLmFingerprint = computeDynamicLmFingerprint(dynamicSources);
+        pack.dynamicLmTotalBytes = computeDynamicLmTotalBytes(dynamicSources);
         return pack;
     }
 
@@ -952,13 +943,31 @@ public final class GboardMultiGlideDictionaryManager {
         return sb.toString();
     }
 
-    private static void refreshDynamicSourcesIfChanged(Context appContext, LanguagePack pack, String key) {
-        if (appContext == null || pack == null) return;
+    private static long computeDynamicLmTotalBytes(List<DynamicLmSource> sources) {
+        if (sources == null || sources.isEmpty()) return 0L;
+        long total = 0L;
+        for (int i = 0; i < sources.size(); i++) {
+            total += sources.get(i).file.length();
+        }
+        return total;
+    }
+
+    /**
+     * Refreshes dynamic LMs when their metadata changes. Returns {@code true} when dynamic LMs
+     * shrank/cleared (e.g. user deleted learned words in Gboard), signaling the caller to perform
+     * a clean background pack rebuild so deleted words are removed from the trie.
+     */
+    private static boolean refreshDynamicSourcesIfChanged(Context appContext, LanguagePack pack, String key) {
+        if (appContext == null || pack == null) return false;
         try {
             List<DynamicLmSource> sources = resolveDynamicLmSources(appContext, key);
             String newFp = computeDynamicLmFingerprint(sources);
             if (newFp.equals(pack.dynamicLmFingerprint)) {
-                return;
+                return false;
+            }
+            long newTotalBytes = computeDynamicLmTotalBytes(sources);
+            if (newTotalBytes < pack.dynamicLmTotalBytes) {
+                return true;
             }
             // Read dynamic LMs outside the write lock so decoding is never stalled on file I/O.
             List<GboardDynamicLmReader.DynamicLmEntries> fetched = new ArrayList<>(sources.size());
@@ -978,6 +987,7 @@ public final class GboardMultiGlideDictionaryManager {
                 applyRecordedCommits(pack.trie, key, pack.hasDedicatedUmlauts);
                 pack.trie.compact();
                 pack.dynamicLmFingerprint = newFp;
+                pack.dynamicLmTotalBytes = newTotalBytes;
                 if (Log.isLoggable(TAG, Log.DEBUG)) {
                     Log.i(TAG, "Refreshed dynamic LMs for '" + key + "' (merged=" + merged + ")");
                 }
@@ -987,6 +997,7 @@ public final class GboardMultiGlideDictionaryManager {
         } catch (Throwable t) {
             Log.w(TAG, "Incremental dynamic LM refresh failed for " + key + ": " + t.getMessage());
         }
+        return false;
     }
 
     private static void applyRecordedCommits(MultiGlideTrie trie, String key, boolean hasDedicatedUmlauts) {
@@ -1055,44 +1066,22 @@ public final class GboardMultiGlideDictionaryManager {
     }
 
     /**
-     * Learns a committed word into the active MultiGlideTrie & BigramTable so user-typed
-     * vocabulary is immediately available for subsequent 2-finger swipes.
+     * Learns an in-session committed word into the active MultiGlideTrie & BigramTable.
+     * Persistent learned words come directly from Gboard's {@code USER_HISTORY} Dynamic LM
+     * and Android's {@code UserDictionary}.
      */
     public static void recordCommittedWord(String prevWord, String committedWord, String lang) {
-        recordCommittedWord(null, prevWord, committedWord, lang);
-    }
-
-    /**
-     * Learns a committed word (from MultiGlide, peck-typing, or stock swipe) into the active
-     * MultiGlideTrie & BigramTable and persists commit counts across Gboard restarts.
-     */
-    public static void recordCommittedWord(
-            Context context,
-            String prevWord,
-            String committedWord,
-            String lang
-    ) {
         if (!GboardDynamicLmReader.isValidLearnedWord(committedWord)) return;
         String key = normalizeLanguageKey(lang);
-        Context appContext = (context != null && context.getApplicationContext() != null)
-                ? context.getApplicationContext()
-                : context;
-        if (appContext != null) {
-            ensurePersistedCommitsLoaded(appContext);
-        }
 
         String countKey = key + "|" + committedWord.toLowerCase(Locale.ROOT);
         COMMIT_DISPLAY_FORMS.merge(countKey, committedWord, (existing, incoming) -> {
-            // Preserve proper-noun capitalization (e.g. "Turjo") if observed.
             if (incoming.length() > 0 && Character.isUpperCase(incoming.charAt(0))) {
                 return incoming;
             }
             return existing;
         });
         int commits = COMMIT_COUNTS.merge(countKey, 1, Integer::sum);
-        if (appContext != null) {
-            schedulePersistCommits(appContext);
-        }
 
         LanguagePack pack = PACKS.get(key);
         if (pack == null) return;
@@ -1129,118 +1118,6 @@ public final class GboardMultiGlideDictionaryManager {
                 targetPack.rwLock.writeLock().unlock();
             }
         });
-    }
-
-    private static void ensurePersistedCommitsLoaded(Context context) {
-        if (context == null || !PERSISTED_COMMITS_LOADED.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            File filesDir = context.getFilesDir();
-            if (filesDir == null) return;
-            File file = new File(filesDir, PERSISTED_COMMITS_FILENAME);
-            loadPersistedCommitsFromFile(file);
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed to load persisted learned words: " + t.getMessage());
-        }
-    }
-
-    private static void schedulePersistCommits(Context appContext) {
-        if (appContext == null || !PERSIST_WRITE_SCHEDULED.compareAndSet(false, true)) {
-            return;
-        }
-        LOADER_EXECUTOR.execute(() -> {
-            try {
-                PERSIST_WRITE_SCHEDULED.set(false);
-                File filesDir = appContext.getFilesDir();
-                if (filesDir == null) return;
-                savePersistedCommitsToFile(new File(filesDir, PERSISTED_COMMITS_FILENAME));
-            } catch (Throwable t) {
-                Log.w(TAG, "Failed to persist learned words: " + t.getMessage());
-            }
-        });
-    }
-
-    static void loadPersistedCommitsFromFile(File file) throws IOException {
-        if (file == null || !file.isFile()) return;
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            String line;
-            int loaded = 0;
-            while ((line = reader.readLine()) != null && loaded < MAX_PERSISTED_COMMITS) {
-                int t1 = line.indexOf('\t');
-                if (t1 <= 0) continue;
-                int t2 = line.indexOf('\t', t1 + 1);
-                if (t2 <= t1 + 1) continue;
-                String langKey = normalizeLanguageKey(line.substring(0, t1));
-                String displayWord = line.substring(t1 + 1, t2);
-                if (!GboardDynamicLmReader.isValidLearnedWord(displayWord)) continue;
-                int count;
-                try {
-                    count = Integer.parseInt(line.substring(t2 + 1).trim());
-                } catch (NumberFormatException ignored) {
-                    continue;
-                }
-                if (count <= 0) continue;
-                String countKey = langKey + "|" + displayWord.toLowerCase(Locale.ROOT);
-                COMMIT_COUNTS.merge(countKey, count, Math::max);
-                COMMIT_DISPLAY_FORMS.putIfAbsent(countKey, displayWord);
-                loaded++;
-            }
-        }
-    }
-
-    static void savePersistedCommitsToFile(File file) throws IOException {
-        if (file == null) return;
-        File parent = file.getParentFile();
-        if (parent != null && !parent.isDirectory()) {
-            //noinspection ResultOfMethodCallIgnored
-            parent.mkdirs();
-        }
-        File tmp = new File(file.getAbsolutePath() + ".tmp");
-        try (BufferedWriter writer = new BufferedWriter(
-                new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
-            int written = 0;
-            for (Map.Entry<String, Integer> entry : COMMIT_COUNTS.entrySet()) {
-                if (written >= MAX_PERSISTED_COMMITS) break;
-                int count = entry.getValue();
-                if (count <= 0) continue;
-                String countKey = entry.getKey();
-                int sep = countKey.indexOf('|');
-                if (sep <= 0) continue;
-                String langKey = countKey.substring(0, sep);
-                String displayWord = COMMIT_DISPLAY_FORMS.getOrDefault(
-                        countKey, countKey.substring(sep + 1));
-                if (!GboardDynamicLmReader.isValidLearnedWord(displayWord)) continue;
-                writer.write(langKey);
-                writer.write('\t');
-                writer.write(displayWord);
-                writer.write('\t');
-                writer.write(Integer.toString(count));
-                writer.newLine();
-                written++;
-            }
-        }
-        if (!tmp.renameTo(file)) {
-            // Fallback for platforms where renameTo fails over an existing target.
-            if (file.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
-            //noinspection ResultOfMethodCallIgnored
-            tmp.renameTo(file);
-        }
-    }
-
-    static void applyRecordedCommitsForTest(MultiGlideTrie trie, String key, boolean hasDedicatedUmlauts) {
-        applyRecordedCommits(trie, normalizeLanguageKey(key), hasDedicatedUmlauts);
-    }
-
-    static void resetPersistedStateForTests() {
-        COMMIT_COUNTS.clear();
-        COMMIT_DISPLAY_FORMS.clear();
-        PERSISTED_COMMITS_LOADED.set(false);
-        PERSIST_WRITE_SCHEDULED.set(false);
     }
 
     static String normalizeLanguageKey(String lang) {
